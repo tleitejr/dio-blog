@@ -1,90 +1,71 @@
-import time
-from typing import Annotated
-from uuid import uuid4
+from datetime import datetime, timedelta, timezone
+from typing import Annotated, Any
 
 import jwt
-from fastapi import Depends, HTTPException, Request, status
-from fastapi.security import HTTPBearer
-from pydantic import BaseModel
+from argon2 import PasswordHasher
+from argon2.exceptions import InvalidHashError, VerifyMismatchError
+from fastapi import Depends, HTTPException, status
+from fastapi.security import OAuth2PasswordBearer
+from jwt import InvalidTokenError
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
-SECRET = "my-secret"
-ALGORITHM = "HS256"
+from src.config import settings
+from src.database import get_session
+from src.models.user import User
 
-
-class AccessToken(BaseModel):
-    iss: str
-    sub: int
-    aud: str
-    exp: float
-    iat: float
-    nbf: float
-    jti: str
+password_hasher = PasswordHasher()
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login")
 
 
-class JWTToken(BaseModel):
-    access_token: AccessToken
+def hash_password(password: str) -> str:
+    return password_hasher.hash(password)
 
 
-def sign_jwt(user_id: int) -> JWTToken:
-    now = time.time()
-    payload = {
-        "iss": "desafio-bank.com.br",
-        "sub": user_id,
-        "aud": "desafio-bank",
-        "exp": now + (60 * 30),  # 30 minutes
-        "iat": now,
-        "nbf": now,
-        "jti": uuid4().hex,
-    }
-    token = jwt.encode(payload, SECRET, algorithm=ALGORITHM)
-    return {"access_token": token}
-
-
-async def decode_jwt(token: str) -> JWTToken | None:
+def verify_password(password: str, password_hash: str) -> bool:
     try:
-        decoded_token = jwt.decode(token, SECRET, audience="desafio-bank", algorithms=[ALGORITHM])
-        _token = JWTToken.model_validate({"access_token": decoded_token})
-        return _token if _token.access_token.exp >= time.time() else None
-    except Exception:
-        return None
+        return password_hasher.verify(password_hash, password)
+    except (VerifyMismatchError, InvalidHashError):
+        return False
 
 
-class JWTBearer(HTTPBearer):
-    def __init__(self, auto_error: bool = True):
-        super(JWTBearer, self).__init__(auto_error=auto_error)
-
-    async def __call__(self, request: Request) -> JWTToken:
-        authorization = request.headers.get("Authorization", "")
-        scheme, _, credentials = authorization.partition(" ")
-
-        if credentials:
-            if not scheme == "Bearer":
-                raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED,
-                    detail="Invalid authentication scheme.",
-                )
-
-            payload = await decode_jwt(credentials)
-            if not payload:
-                raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED,
-                    detail="Invalid or expired token.",
-                )
-            return payload
-        else:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid authorization code.",
-            )
+def create_access_token(user_id: int) -> str:
+    now = datetime.now(timezone.utc)
+    payload = {
+        "sub": str(user_id),
+        "type": "access",
+        "iat": now,
+        "exp": now + timedelta(minutes=settings.access_token_expire_minutes),
+    }
+    return jwt.encode(payload, settings.jwt_secret.get_secret_value(), algorithm=settings.jwt_algorithm)
 
 
 async def get_current_user(
-    token: Annotated[JWTToken, Depends(JWTBearer())],
-) -> dict[str, int]:
-    return {"user_id": token.access_token.sub}
+    token: Annotated[str, Depends(oauth2_scheme)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> User:
+    unauthorized = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Invalid or expired authentication token.",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+    try:
+        payload: dict[str, Any] = jwt.decode(
+            token,
+            settings.jwt_secret.get_secret_value(),
+            algorithms=[settings.jwt_algorithm],
+            options={"require": ["sub", "exp", "iat", "type"]},
+        )
+        if payload.get("type") != "access":
+            raise unauthorized
+        user_id = int(payload["sub"])
+    except (InvalidTokenError, KeyError, TypeError, ValueError):
+        raise unauthorized from None
+
+    user = await session.scalar(select(User).where(User.id == user_id))
+    if user is None:
+        raise unauthorized
+    return user
 
 
-def login_required(current_user: Annotated[dict[str, int], Depends(get_current_user)]):
-    if not current_user:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied")
-    return current_user
+CurrentUser = Annotated[User, Depends(get_current_user)]
